@@ -1,3 +1,5 @@
+import com.github.rahulsom.formal.VerificationExtension
+
 plugins {
     `java-library`
     signing
@@ -5,12 +7,26 @@ plugins {
     `java-gradle-plugin`
     `kotlin-dsl`
     jacoco
+    id("io.github.rahulsom.formal.alloy") version "0.1.0-rc.4"
+    id("io.github.rahulsom.formal.tlaplus") version "0.1.0-rc.4"
 }
 
 description = "V2 Gradle plugin for building Jenkins plugins with Gradle 8+"
 
+alloy {
+    repository()
+    requireExpectations.set(true)
+    exportStates.set(true)
+}
+
+tlaplus {
+    repository()
+    exportStates.set(true)
+}
+
 dependencies {
     implementation(gradleApi())
+    implementation(libs.jna)
     compileOnly(libs.jetbrains.annotations)
     compileOnly(libs.accessmodifier.checker)
     compileOnly(libs.localizer.maven)
@@ -20,6 +36,7 @@ dependencies {
     testImplementation(testFixtures(project(":core")))
     testImplementation(platform(libs.junit5.bom))
     testImplementation(libs.junit5.api)
+    testImplementation(libs.junit5.params)
     testImplementation(libs.assertj.core)
     testImplementation(libs.awaitility)
     testImplementation(libs.commons.io)
@@ -134,6 +151,20 @@ fun Project.registerJavaSpecificTestGradleTask(
     classpath = testSourceSet.runtimeClasspath
     systemProperty("gradle.under.test", gradleVersion)
     setTestNameIncludePatterns(listOf("*IntegrationTest"))
+    for ((language, verificationTask) in listOf("alloy" to "alloyCheck", "tlaplus" to "tlc")) {
+        val exports = project.extensions.getByName(language) as VerificationExtension
+        dependsOn(tasks.named(verificationTask))
+        inputs
+            .files(files(exports.exportDirectory).asFileTree.matching { include("**/*.tsv", "**/*.dump") })
+            .withPropertyName("${language}ExportedStates")
+            .withPathSensitivity(PathSensitivity.RELATIVE)
+        systemProperty(
+            "formal.$language.exportDirectory",
+            exports.exportDirectory
+                .get()
+                .asFile.absolutePath,
+        )
+    }
     javaLauncher.set(
         javaToolchains.launcherFor {
             languageVersion.set(JavaLanguageVersion.of(javaVersion))

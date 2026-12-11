@@ -1,0 +1,12 @@
+input scenario Scenario
+strings roots roots scenario
+strings core coreRoots scenario
+strings a aChildren scenario
+strings b bChildren scenario
+strings x xChildren scenario
+strings y yChildren scenario
+strings p pChildren scenario
+strings e eChildren scenario
+strings m mChildren scenario
+strings expected expected scenario
+strings legacy previous scenario

@@ -48,3 +48,7 @@ jobs:
           path: |
             **/build/reports/tests/**
             **/build/test-results/**
+            **/build/reports/alloy/**
+            **/build/formal/alloy/**
+            **/build/reports/tlaplus/**
+            **/build/formal/tlaplus/**

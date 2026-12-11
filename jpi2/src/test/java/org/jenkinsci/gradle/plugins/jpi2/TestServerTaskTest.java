@@ -17,6 +17,17 @@ import org.junit.jupiter.api.io.TempDir;
 class TestServerTaskTest {
 
     @Test
+    void cleansWorkDirectoryContainingReadOnlyFiles(@TempDir Path root) throws Exception {
+        var workDir = Files.createDirectories(root.resolve("jenkins-work/secrets"));
+        var secret = Files.writeString(workDir.resolve("secret.key"), "test-secret");
+        assertThat(secret.toFile().setReadOnly()).isTrue();
+
+        task().cleanupWorkDirectory(root.resolve("jenkins-work"));
+
+        assertThat(root.resolve("jenkins-work")).doesNotExist();
+    }
+
+    @Test
     void recognizesSuccessfulStartup() {
         assertThat(TestServerTask.verdictForLine("INFO Jenkins is fully up and running"))
                 .isEqualTo(new TestServerTask.LaunchResult(TestServerTask.Status.SUCCESS, 0, null));

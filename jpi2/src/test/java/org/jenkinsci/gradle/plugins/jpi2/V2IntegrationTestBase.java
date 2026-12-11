@@ -2,6 +2,7 @@ package org.jenkinsci.gradle.plugins.jpi2;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.sun.jna.Native;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
@@ -87,10 +88,11 @@ abstract class V2IntegrationTestBase {
 
     @NotNull
     static String getBasePluginConfigWithBuildscriptClasspath(String pluginJarPath) {
-        return String.format(/* language=kotlin */ """
+        return String.format(
+                /* language=kotlin */ """
                 buildscript {
                     dependencies {
-                        classpath(files("%s"))
+                        classpath(files("%s", "%s"))
                     }
                 }
                 apply(plugin = "org.jenkins-ci.jpi2")
@@ -109,7 +111,9 @@ abstract class V2IntegrationTestBase {
                 }
                 group = "com.example"
                 version = "1.0.0"
-                """, pluginJarPath.replace("\\", "\\\\"));
+                """,
+                pluginJarPath.replace("\\", "\\\\"),
+                getCodeSourceRoot(Native.class).getAbsolutePath().replace("\\", "\\\\"));
     }
 
     @NotNull

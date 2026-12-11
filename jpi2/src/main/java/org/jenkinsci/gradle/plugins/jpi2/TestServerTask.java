@@ -1,24 +1,20 @@
 package org.jenkinsci.gradle.plugins.jpi2;
 
-import java.io.BufferedReader;
 import java.io.File;
 import java.io.IOException;
-import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
-import java.util.concurrent.ExecutionException;
-import java.util.concurrent.Executors;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
 import java.util.function.Consumer;
+import javax.inject.Inject;
 import org.gradle.api.DefaultTask;
 import org.gradle.api.GradleException;
 import org.gradle.api.file.ConfigurableFileCollection;
+import org.gradle.api.file.FileSystemOperations;
 import org.gradle.api.file.RegularFileProperty;
 import org.gradle.api.provider.ListProperty;
 import org.gradle.api.provider.MapProperty;
@@ -63,6 +59,12 @@ import org.jetbrains.annotations.NotNull;
  */
 @CacheableTask
 public abstract class TestServerTask extends DefaultTask {
+
+    /**
+     * Provides access to Gradle's file system operations, used for tasks like copying or deleting files.
+     */
+    @Inject
+    protected abstract FileSystemOperations getFileSystemOperations();
 
     private static final List<String> FAILURE_MESSAGES =
             List.of("Failed Loading plugin", "Jenkins stopped", "java.io.IOException: Failed to load");
@@ -228,13 +230,13 @@ public abstract class TestServerTask extends DefaultTask {
     public void runTestServer() {
         var timeout = Integer.parseInt(System.getProperty("testServer.timeoutSeconds", "120"));
         var maxAttempts = Math.max(1, Integer.parseInt(System.getProperty("testServer.maxAttempts", "2")));
+        if (timeout <= 0) throw new GradleException("testServer.timeoutSeconds must be positive");
 
         clearSuccessMarker();
 
         for (int attempt = 1; attempt <= maxAttempts; attempt++) {
-            Path workDir = null;
             try {
-                workDir = createWorkDirectory();
+                var workDir = createWorkDirectory();
                 var result = attemptLaunch(workDir, timeout);
                 switch (result.status()) {
                     case SUCCESS -> {
@@ -264,8 +266,6 @@ public abstract class TestServerTask extends DefaultTask {
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 throw new GradleException("Process interrupted", e);
-            } finally {
-                cleanupWorkDirectory(workDir);
             }
         }
     }
@@ -275,61 +275,27 @@ public abstract class TestServerTask extends DefaultTask {
      * successful start or the timeout. A fresh work directory is used per attempt.
      */
     private LaunchResult attemptLaunch(Path workDir, int timeout) throws IOException, InterruptedException {
-        return awaitLaunch(
-                launchProcess(getCommandLine(workDir)),
-                timeout,
-                line -> getLogger().lifecycle("    {}", line));
+        Process process;
+        try {
+            process = launchProcess(getCommandLine(workDir));
+        } catch (IOException | RuntimeException | InterruptedException e) {
+            try {
+                cleanupWorkDirectory(workDir);
+            } catch (RuntimeException cleanupFailure) {
+                e.addSuppressed(cleanupFailure);
+            }
+            throw e;
+        }
+        return JenkinsLaunchProcess.run(
+                process,
+                Duration.ofSeconds(timeout),
+                line -> getLogger().lifecycle("    {}", line),
+                () -> cleanupWorkDirectory(workDir));
     }
 
     static LaunchResult awaitLaunch(Process process, int timeout, Consumer<String> output)
             throws IOException, InterruptedException {
-        var executor = Executors.newSingleThreadExecutor(runnable -> {
-            var thread = new Thread(runnable, "jenkins-startup-output");
-            thread.setDaemon(true);
-            return thread;
-        });
-        var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(timeout);
-        var reader = new BufferedReader(new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8));
-        var verdict = executor.submit(() -> readUntilVerdict(reader, output));
-        try {
-            var result = verdict.get(timeout, TimeUnit.SECONDS);
-            if (result.status() == Status.EXITED) {
-                var remaining = Math.max(0, deadline - System.nanoTime());
-                if (!process.waitFor(remaining, TimeUnit.NANOSECONDS)) {
-                    return new LaunchResult(Status.TIMEOUT, -1, null);
-                }
-                return new LaunchResult(Status.EXITED, process.exitValue(), null);
-            }
-            return result;
-        } catch (TimeoutException e) {
-            return new LaunchResult(Status.TIMEOUT, -1, null);
-        } catch (ExecutionException e) {
-            if (e.getCause() instanceof IOException failure) {
-                throw failure;
-            }
-            if (e.getCause() instanceof RuntimeException failure) {
-                throw failure;
-            }
-            if (e.getCause() instanceof Error failure) {
-                throw failure;
-            }
-            throw new IOException("Failed to read Jenkins startup output", e.getCause());
-        } finally {
-            // Reading a process pipe does not respond to interruption. Waiting on the future
-            // lets cancellation reach this cleanup even when Jenkins never writes another line.
-            verdict.cancel(true);
-            destroyTree(process);
-            executor.shutdownNow();
-            try {
-                process.waitFor(5, TimeUnit.SECONDS);
-            } finally {
-                // Closing stdout can make a launcher exit on a broken pipe before its children
-                // are captured. Close only after teardown, once no reader can block cancellation.
-                if (executor.awaitTermination(5, TimeUnit.SECONDS)) {
-                    reader.close();
-                }
-            }
-        }
+        return JenkinsLaunchProcess.run(process, Duration.ofSeconds(timeout), output, () -> {});
     }
 
     private void clearSuccessMarker() {
@@ -352,43 +318,8 @@ public abstract class TestServerTask extends DefaultTask {
     }
 
     @NotNull
-    private Process launchProcess(List<String> commandLine) throws IOException {
-        var arguments = commandLine.get(0).toLowerCase(Locale.ROOT).endsWith(".bat")
-                ? commandLine
-                : WindowsGradleLauncher.processArguments(commandLine);
-        return new ProcessBuilder(arguments)
-                .directory(new File(getRootDir().get()))
-                .redirectErrorStream(true)
-                .start();
-    }
-
-    /**
-     * {@link Process#destroy()} only terminates the launched process itself, not the forked
-     * JavaExec JVM it starts, so that JVM (and the Jenkins server port/files it holds) would
-     * otherwise keep running for the rest of the build.
-     */
-    private static void destroyTree(Process process) {
-        process.descendants().forEach(ProcessHandle::destroyForcibly);
-        process.destroyForcibly();
-    }
-
-    /**
-     * Streams the nested build's output until Jenkins reports success, prints a known failure, or
-     * the stream closes. The caller owns process termination and determines whether an unresolved
-     * stream close was a timeout or an independent exit.
-     */
-    private static LaunchResult readUntilVerdict(BufferedReader stdoutReader, Consumer<String> output)
-            throws IOException {
-        String stdout;
-
-        while ((stdout = stdoutReader.readLine()) != null) {
-            output.accept(stdout);
-            var verdict = verdictForLine(stdout);
-            if (verdict != null) {
-                return verdict;
-            }
-        }
-        return new LaunchResult(Status.EXITED, -1, null);
+    private Process launchProcess(List<String> commandLine) throws IOException, InterruptedException {
+        return ContainedJenkinsProcess.start(commandLine, new File(getRootDir().get()));
     }
 
     static LaunchResult verdictForLine(String stdout) {
@@ -426,16 +357,15 @@ public abstract class TestServerTask extends DefaultTask {
         return Files.createTempDirectory(getTemporaryDir().toPath(), "jenkins-work-");
     }
 
-    private void cleanupWorkDirectory(Path workDir) {
+    void cleanupWorkDirectory(Path workDir) {
         if (workDir == null || Boolean.getBoolean(WorkDirectorySettings.PRESERVE_TEST_WORK_DIR_SYSTEM_PROPERTY)) {
             return;
         }
 
-        try (var paths = Files.walk(workDir)) {
-            paths.sorted(Comparator.reverseOrder()).map(Path::toFile).forEach(File::delete);
-        } catch (IOException e) {
-            throw new GradleException("Failed to clean temporary Jenkins work directory " + workDir, e);
-        }
+        // Job completion can precede Windows releasing the last mapped JAR file.
+        WorkDirectoryCleanup.run(
+                () -> getFileSystemOperations().delete(spec -> spec.delete(workDir)),
+                File.separatorChar == '\\' ? Duration.ofSeconds(5) : Duration.ZERO);
     }
 
     @NotNull
@@ -470,6 +400,8 @@ public abstract class TestServerTask extends DefaultTask {
         commandLine.add("--gradle-user-home");
         commandLine.add(slashify(getGradleUserHome().get()));
 
+        // A single-use Gradle daemon must inherit the launcher's process group on POSIX.
+        commandLine.add("-Dorg.gradle.native=false");
         commandLine.add("--no-daemon");
         if (getOffline().get()) commandLine.add("--offline");
         if (getBuildCacheEnabled().get()) commandLine.add("--build-cache");
