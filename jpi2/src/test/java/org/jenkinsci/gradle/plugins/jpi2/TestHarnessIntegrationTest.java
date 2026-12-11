@@ -12,6 +12,40 @@ import org.junit.jupiter.api.Test;
 class TestHarnessIntegrationTest extends V2IntegrationTestBase {
 
     @Test
+    void cleanConsumerTestBuildsTheSiblingPluginBeforeInstallingIt() throws IOException {
+        var ith = new IntegrationTestHelper(tempDir, "8.14");
+        initBuild(ith);
+        Files.writeString(
+                ith.inProjectDir("settings.gradle.kts").toPath(),
+                "rootProject.name = \"test-plugin\"\ninclude(\"provider\")");
+        ith.mkDirInProjectDir("provider");
+        Files.writeString(ith.inProjectDir("provider/build.gradle.kts").toPath(), getBasePluginConfig());
+        Files.writeString(ith.inProjectDir("build.gradle.kts").toPath(), getBasePluginConfig() + """
+                dependencies { testImplementation(project(":provider")) }
+                """);
+        ith.mkDirInProjectDir("src/test/java/com/example");
+        Files.writeString(
+                ith.inProjectDir("src/test/java/com/example/DependencyTest.java")
+                        .toPath(),
+                """
+                package com.example;
+                import org.junit.jupiter.api.Test;
+                import static org.junit.jupiter.api.Assertions.assertNotNull;
+                class DependencyTest {
+                    @Test void siblingPluginIsInstalled() {
+                        assertNotNull(getClass().getClassLoader().getResource("test-dependencies/provider.jpi"));
+                    }
+                }
+                """);
+        var result = ith.gradleRunner()
+                .withArguments("clean", ":provider:clean", "test")
+                .build();
+        assertThat(result.task(":provider:jpi")).isNotNull();
+        assertThat(ith.inProjectDir("build/jpi-plugin/test/test-dependencies/provider.jpi"))
+                .exists();
+    }
+
+    @Test
     void shouldHaveTestDependencies() throws IOException {
         // given
         var ith = new IntegrationTestHelper(tempDir, "8.14");

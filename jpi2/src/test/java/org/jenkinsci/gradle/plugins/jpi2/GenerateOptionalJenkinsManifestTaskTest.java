@@ -6,8 +6,18 @@ import static org.jenkinsci.gradle.plugins.jpi2.GenerateOptionalJenkinsManifestT
 
 import java.util.List;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 class GenerateOptionalJenkinsManifestTaskTest {
+
+    @ParameterizedTest
+    @CsvSource({"YES,true", "NO,false", "MAYBE,"})
+    void preservesDynamicLoadingWithOtherAnnotationAttributes(String value, Boolean expected) {
+        var entry = ExtensionEntry.parse(
+                "com.example.Extension{dynamicLoadable=" + value + ", optional=true, ordinal=100.0}");
+        assertThat(resolveDynamicLoadingSupport(List.of(entry))).isEqualTo(expected);
+    }
 
     @Test
     void parseReadsDynamicLoadableValue() {

@@ -6,6 +6,13 @@
     {
       "matchManagers": ["github-actions"],
       "enabled": false
+    },
+    {
+      "matchPackageNames": [
+        "com.gradle.plugin-publish",
+        "com.gradle.plugin-publish:com.gradle.plugin-publish.gradle.plugin"
+      ],
+      "automerge": false
     }
   ]
 }

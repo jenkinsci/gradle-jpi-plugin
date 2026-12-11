@@ -2,12 +2,12 @@ package org.jenkinsci.gradle.plugins.jpi2;
 
 import java.io.File;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import org.gradle.api.GradleException;
 
 /** Avoids the extra shell parsing performed by Gradle's Windows batch launcher. */
 final class WindowsGradleLauncher {
@@ -49,7 +49,7 @@ final class WindowsGradleLauncher {
             command.add("org.gradle.launcher.GradleMain");
             return command;
         } catch (IOException e) {
-            throw new GradleException("Cannot read Gradle's Java launcher in " + libraryDirectory, e);
+            throw new UncheckedIOException("Cannot read Gradle's Java launcher in " + libraryDirectory, e);
         }
     }
 

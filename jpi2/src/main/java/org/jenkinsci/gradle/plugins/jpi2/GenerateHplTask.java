@@ -29,6 +29,9 @@ public abstract class GenerateHplTask extends DefaultTask {
     /** Standard name under which this task is registered. */
     public static final String TASK_NAME = "generateJenkinsServerHpl";
 
+    /**
+     * Generates an HPL (Hudson Plugin Link) file for running Jenkins against local classes and resources.
+     */
     public GenerateHplTask() {
         // The path input below cannot carry the tasks that produce these files.
         dependsOn(getLibraries());

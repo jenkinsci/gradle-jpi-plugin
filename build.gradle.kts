@@ -73,6 +73,7 @@ spotless {
     java {
         palantirJavaFormat()
         target("**/*.java")
+        targetExclude("**/build/**")
     }
     kotlin {
         ktlint()

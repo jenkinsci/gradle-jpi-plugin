@@ -3,7 +3,6 @@ package org.jenkinsci.gradle.plugins.jpi2;
 import static org.jenkinsci.gradle.plugins.jpi2.ArtifactType.ARTIFACT_TYPE_ATTRIBUTE;
 
 import java.util.ArrayList;
-import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -14,47 +13,81 @@ import java.util.stream.Collectors;
 import org.gradle.api.Project;
 import org.gradle.api.artifacts.Configuration;
 import org.gradle.api.artifacts.Dependency;
+import org.gradle.api.artifacts.ExternalModuleDependency;
 import org.gradle.api.artifacts.ModuleDependency;
-import org.gradle.api.artifacts.ProjectDependency;
-import org.gradle.api.artifacts.ResolvedDependency;
-import org.gradle.api.artifacts.component.ComponentIdentifier;
+import org.gradle.api.artifacts.ResolvedArtifact;
 import org.gradle.api.artifacts.component.ModuleComponentIdentifier;
 import org.gradle.api.artifacts.component.ProjectComponentIdentifier;
-import org.gradle.api.artifacts.result.DependencyResult;
-import org.gradle.api.artifacts.result.ResolvedComponentResult;
 import org.gradle.api.artifacts.result.ResolvedDependencyResult;
-import org.gradle.api.artifacts.result.ResolvedVariantResult;
 import org.gradle.api.artifacts.result.UnresolvedDependencyResult;
+import org.gradle.api.attributes.Attribute;
+import org.gradle.api.attributes.AttributeContainer;
 import org.gradle.api.attributes.Category;
-import org.gradle.api.attributes.LibraryElements;
 import org.gradle.api.attributes.Usage;
 import org.gradle.api.file.FileCollection;
-import org.jetbrains.annotations.NotNull;
+import org.gradle.api.internal.artifacts.configurations.ConfigurationInternal;
 
-/**
- * Resolves the library JARs that should be bundled into the plugin or referenced by HPL.
- */
+/** Resolves the library JARs that should be bundled into the plugin or referenced by HPL. */
 class RuntimeClasspathArtifacts {
     private final Project project;
     private final Configuration configuration;
     private final Configuration jenkinsCore;
     private final FileCollection bundledLibraries;
     private FileCollection resolvedBundledLibraries;
+    private Configuration resolutionTemplate;
+    private Selection selection;
+    private Set<ModuleComponentIdentifier> bundledModules;
 
     RuntimeClasspathArtifacts(Project project, Configuration configuration, Configuration jenkinsCore) {
         this.project = project;
         this.configuration = configuration;
         this.jenkinsCore = jenkinsCore;
+        // Copy rules after resolution has consumed callbacks, without losing those rules.
+        ((ConfigurationInternal) configuration).getResolutionStrategy().setKeepStateRequiredForGraphResolution(true);
         bundledLibraries = project.getObjects().fileCollection().from(project.provider(this::resolveBundledLibraries));
     }
 
-    @NotNull
     FileCollection getBundledLibraries() {
         return bundledLibraries;
     }
 
-    Set<ModuleComponentIdentifier> getBundledModules() {
-        configuration.getIncoming().getResolutionResult().getAllDependencies().stream()
+    synchronized Set<ModuleComponentIdentifier> getBundledModules() {
+        if (bundledModules == null) {
+            bundledModules = selection().artifacts().stream()
+                    .map(ArtifactMetadata::artifact)
+                    .map(artifact -> artifact.getId().getComponentIdentifier())
+                    .filter(ModuleComponentIdentifier.class::isInstance)
+                    .map(ModuleComponentIdentifier.class::cast)
+                    .collect(Collectors.toUnmodifiableSet());
+        }
+        return bundledModules;
+    }
+
+    private synchronized FileCollection resolveBundledLibraries() {
+        if (resolvedBundledLibraries == null) {
+            var selected = selection();
+            // Metadata remains useful when a JAR is unavailable; packaging must report failures.
+            for (var graph : selected.graphs()) graph.getResolvedConfiguration().rethrowFailure();
+            var localFiles = selected.libraries()
+                    .getIncoming()
+                    .artifactView(view -> view.componentFilter(id ->
+                            !(id instanceof ModuleComponentIdentifier) && !(id instanceof ProjectComponentIdentifier)))
+                    .getFiles();
+            resolvedBundledLibraries = project.files(
+                            selected.artifacts().stream()
+                                    .map(metadata -> metadata.artifact().getFile())
+                                    .toList(),
+                            localFiles)
+                    .builtBy(selected.libraries());
+        }
+        return resolvedBundledLibraries;
+    }
+
+    private synchronized Selection selection() {
+        if (selection != null) return selection;
+        resolutionTemplate();
+        var resolution = configuration.getIncoming().getResolutionResult();
+        resolution.getAllDependencies().stream()
                 .filter(UnresolvedDependencyResult.class::isInstance)
                 .map(UnresolvedDependencyResult.class::cast)
                 .forEach(dependency -> project.getLogger()
@@ -62,260 +95,247 @@ class RuntimeClasspathArtifacts {
                                 "License metadata is incomplete: {}: {}",
                                 dependency.getAttempted().getDisplayName(),
                                 dependency.getFailure().getMessage()));
-        var root = configuration.getIncoming().getResolutionResult().getRoot();
-        var components = configuration.getIncoming().getResolutionResult().getAllComponents();
-        var core = jenkinsCore.getIncoming().getResolutionResult().getAllComponents().stream()
-                .map(ResolvedComponentResult::getId)
-                .collect(Collectors.toSet());
-        var currentBuild = ((ProjectComponentIdentifier) root.getId()).getBuild();
-        var pluginPaths = project.getRootProject().getAllprojects().stream()
-                .filter(candidate -> candidate != project)
-                .filter(candidate -> candidate.getTasks().getNames().contains(V2JpiPlugin.JPI_TASK))
-                .map(Project::getPath)
-                .collect(Collectors.toSet());
-        var plugins = components.stream()
-                .filter(component -> {
-                    if (component.getId() instanceof ProjectComponentIdentifier id) {
-                        return id.getBuild().equals(currentBuild) && pluginPaths.contains(id.getProjectPath());
-                    }
-                    return component.getVariants().stream()
-                            .anyMatch(variant ->
-                                    variant.getDisplayName().equals(HpiMetadataRule.DEFAULT_RUNTIME_VARIANT));
+        var declarations = configuration.getAllDependencies().stream()
+                .flatMap(request -> DependencyRequests.split(request).stream())
+                .toList();
+        var requestsByDeclaration = DependencyRequests.resolved(configuration, declarations);
+        var runtimeArtifacts = ArtifactMetadata.read(configuration);
+        var pluginRequests = new ArrayList<Dependency>();
+        var ordinaryRequests = new ArrayList<Dependency>();
+        var selectedArtifacts = new HashMap<Dependency, List<ArtifactMetadata>>();
+        for (var request : declarations) {
+            var matches = requestsByDeclaration.get(request);
+            var explicit = request instanceof ModuleDependency module
+                    && !module.getArtifacts().isEmpty();
+            var plugin = matches.stream()
+                    .anyMatch(edge -> DependencyRequests.pluginRequest(request, edge)
+                            || !DependencyRequests.explicitLibrary(request) && isLocalPlugin(edge));
+            if (plugin) {
+                pluginRequests.add(request);
+            } else {
+                ordinaryRequests.add(request);
+                selectedArtifacts.put(
+                        request,
+                        runtimeArtifacts.stream()
+                                .filter(metadata -> matches.stream()
+                                        .anyMatch(edge -> edge.getSelected()
+                                                        .getId()
+                                                        .equals(metadata.artifact()
+                                                                .getId()
+                                                                .getComponentIdentifier())
+                                                && (explicit || metadata.matches(edge.getResolvedVariant()))))
+                                .filter(metadata -> selects(request, metadata.artifact()))
+                                .toList());
+            }
+        }
+        var graphs = new ArrayList<Configuration>(List.of(configuration, jenkinsCore));
+        var provided = ArtifactMetadata.read(jenkinsCore).stream()
+                .map(ProvidedArtifact::of)
+                .collect(Collectors.toCollection(HashSet::new));
+        if (!pluginRequests.isEmpty()) {
+            var providerRoots = pluginRequests.stream()
+                    .flatMap(request ->
+                            requestsByDeclaration.get(request).stream().map(edge -> providerRoot(request, edge)))
+                    .toList();
+            var providers = providerGraph(providerRoots);
+            var attributes = configuration.getAttributes();
+            attributes.keySet().forEach(key -> copyAttribute(providers.getAttributes(), attributes, key));
+            graphs.add(providers);
+            var artifacts = ArtifactMetadata.read(providers);
+            var providerRequests = DependencyRequests.resolved(providers);
+            artifacts.stream()
+                    .filter(metadata -> !DependencyRequests.pluginArchive(metadata, artifacts, providerRequests))
+                    .map(ProvidedArtifact::of)
+                    .forEach(provided::add);
+            var pluginVariants = artifacts.stream()
+                    .filter(metadata -> DependencyRequests.pluginArchive(metadata, artifacts, providerRequests))
+                    .map(PluginComponent::of)
+                    .collect(Collectors.toSet());
+            var classRequests = providerRoots.stream()
+                    .map(request -> {
+                        var copy = request.copy();
+                        if (copy instanceof ModuleDependency module) {
+                            module.getArtifacts().clear();
+                            if (module.getTargetConfiguration() != null) module.setTargetConfiguration(null);
+                            if (module.getAttributes().keySet().contains(ARTIFACT_TYPE_ATTRIBUTE))
+                                module.attributes(values -> values.attribute(
+                                        ARTIFACT_TYPE_ATTRIBUTE,
+                                        project.getObjects().named(ArtifactType.class, ArtifactType.PLUGIN_JAR)));
+                        }
+                        return copy;
+                    })
+                    .toList();
+            var classes = providerGraph(classRequests);
+            libraryAttributes(classes);
+            // Archive and classes variants can use unrelated filenames and classifiers.
+            ArtifactMetadata.read(classes).stream()
+                    .filter(metadata -> pluginVariants.contains(PluginComponent.of(metadata)))
+                    .map(ProvidedArtifact::of)
+                    .forEach(provided::add);
+        }
+        var requests = ordinaryRequests.stream()
+                .filter(request -> {
+                    var artifacts = selectedArtifacts.get(request);
+                    // Artifact-free project/aggregator roots can still supply transitive libraries.
+                    return artifacts.isEmpty()
+                            || artifacts.stream().anyMatch(metadata -> retainedJar(metadata, provided));
                 })
-                .map(ResolvedComponentResult::getId)
-                .collect(Collectors.toSet());
-        var pluginEdges = new HashSet<ResolvedDependencyResult>();
-        collectPluginEdges(root.getDependencies(), plugins, pluginEdges, new HashSet<>());
-        var provided = new HashSet<ComponentIdentifier>();
-        var providedVariants = new HashSet<Variant>();
-        pluginEdges.forEach(edge -> collectProvidedComponents(edge, Set.of(), plugins, provided, providedVariants));
-        var bundled = new HashSet<ComponentIdentifier>();
-        var bundledVariants = new HashSet<Variant>();
-        root.getDependencies().stream()
-                .filter(edge -> !edge.isConstraint())
-                .filter(ResolvedDependencyResult.class::isInstance)
-                .map(ResolvedDependencyResult.class::cast)
-                .filter(edge ->
-                        !core.contains(edge.getSelected().getId()) && !providedVariants.contains(Variant.of(edge)))
-                .forEach(edge -> collectBundledComponents(edge, bundled, bundledVariants));
-        bundled.removeAll(provided);
-        // Artifact enumeration also evaluates local file collections, even with a component
-        // filter. Metadata lookup must not snapshot generated files before their producers run.
-        return bundledVariants.stream()
-                .filter(variant -> bundled.contains(variant.component()))
-                .filter(variant -> variant.component() instanceof ModuleComponentIdentifier)
-                .filter(variant -> {
-                    var attributes = variant.variant().getAttributes();
-                    var category = attributes.getAttribute(Category.CATEGORY_ATTRIBUTE);
-                    var elements = attributes.getAttribute(LibraryElements.LIBRARY_ELEMENTS_ATTRIBUTE);
-                    return (category == null || Category.LIBRARY.equals(category.getName()))
-                            && (elements == null || LibraryElements.JAR.equals(elements.getName()));
-                })
-                .map(variant -> (ModuleComponentIdentifier) variant.component())
-                .collect(Collectors.toSet());
+                .toList();
+        var libraries = resolutionGraph(requests);
+        libraryAttributes(libraries);
+        libraries.shouldResolveConsistentlyWith(configuration);
+        graphs.add(libraries);
+        var artifacts = ArtifactMetadata.read(libraries).stream()
+                .filter(metadata -> retainedJar(metadata, provided))
+                .toList();
+        selection = new Selection(libraries, artifacts, List.copyOf(graphs));
+        return selection;
     }
 
-    private synchronized FileCollection resolveBundledLibraries() {
-        if (resolvedBundledLibraries != null) {
-            return resolvedBundledLibraries;
-        }
-        var roots = configuration.getResolvedConfiguration().getFirstLevelModuleDependencies();
-        var pluginTransitives = getAllJpiPluginTransitiveDependencies(roots);
-        var provided = getAllJenkinsCoreDependencies();
-        provided.addAll(pluginTransitives);
-        var providedModules = provided.stream().map(Module::of).collect(Collectors.toSet());
-        var directJarDependencies = getDirectJarDependencies(roots, providedModules);
-        var detachedConfiguration =
-                project.getConfigurations().detachedConfiguration(directJarDependencies.toArray(new Dependency[0]));
-        var attributes = detachedConfiguration.getAttributes();
+    private void libraryAttributes(Configuration libraries) {
+        var attributes = libraries.getAttributes();
         attributes.attribute(Usage.USAGE_ATTRIBUTE, project.getObjects().named(Usage.class, Usage.JAVA_RUNTIME));
         attributes.attribute(Category.CATEGORY_ATTRIBUTE, project.getObjects().named(Category.class, Category.LIBRARY));
         attributes.attribute(
                 ARTIFACT_TYPE_ATTRIBUTE, project.getObjects().named(ArtifactType.class, ArtifactType.PLUGIN_JAR));
-        detachedConfiguration.shouldResolveConsistentlyWith(configuration);
-
-        var jpiProvidedJars = pluginTransitives.stream()
-                .flatMap(dependency -> dependency.getModuleArtifacts().stream())
-                .filter(artifact -> "jar".equals(artifact.getExtension()))
-                .map(artifact -> artifact.getFile().getName())
-                .collect(Collectors.toSet());
-        resolvedBundledLibraries = detachedConfiguration.filter(file -> !jpiProvidedJars.contains(file.getName()));
-        return resolvedBundledLibraries;
     }
 
-    private record Module(String group, String name) {
-        static Module of(ResolvedDependency dependency) {
-            return new Module(dependency.getModuleGroup(), dependency.getModuleName());
+    private boolean retainedJar(ArtifactMetadata metadata, Set<ProvidedArtifact> provided) {
+        return "jar".equals(metadata.artifact().getExtension()) && !provided.contains(ProvidedArtifact.of(metadata));
+    }
+
+    private record PluginComponent(Object component, Set<String> capabilities) {
+        static PluginComponent of(ArtifactMetadata metadata) {
+            return new PluginComponent(metadata.artifact().getId().getComponentIdentifier(), metadata.capabilities());
         }
     }
 
-    @NotNull
-    private List<Dependency> getDirectJarDependencies(
-            Set<ResolvedDependency> resolvedDependencies, Set<Module> providedModules) {
-        var requestedDependencies = configuration.getAllDependencies();
-
-        var projectPathMap = buildProjectPathMap();
-
-        return resolvedDependencies.stream()
-                .filter(dependency -> !providedModules.contains(Module.of(dependency)))
-                .flatMap(dependency -> dependency.getModuleArtifacts().stream()
-                        .filter(artifact -> "jar".equals(artifact.getExtension()))
-                        .flatMap(
-                                artifact -> requestedDependencies.stream()
-                                        .filter(reqDep -> matches(dependency, reqDep, projectPathMap))
-                                        .findFirst()
-                                        .stream()))
-                .collect(Collectors.toCollection(ArrayList::new));
-    }
-
-    @NotNull
-    private Map<String, String> buildProjectPathMap() {
-        var projectPathMap = new HashMap<String, String>();
-
-        configuration.getResolvedConfiguration().getResolvedArtifacts().stream()
-                .filter(it -> it.getId().getComponentIdentifier() instanceof ProjectComponentIdentifier)
-                .forEach(artifact -> {
-                    ComponentIdentifier componentIdentifier = artifact.getId().getComponentIdentifier();
-                    if (componentIdentifier instanceof ProjectComponentIdentifier p) {
-                        var moduleGroup = artifact.getModuleVersion().getId().getGroup();
-                        var moduleName = artifact.getModuleVersion().getId().getName();
-                        var key = moduleGroup + ":" + moduleName;
-                        projectPathMap.put(key, p.getProjectPath());
-                    }
-                });
-
-        return projectPathMap;
-    }
-
-    @NotNull
-    private Set<ResolvedDependency> getAllJenkinsCoreDependencies() {
-        var allDependencies = new HashSet<ResolvedDependency>();
-        var firstLevelDependencies = jenkinsCore.getResolvedConfiguration().getFirstLevelModuleDependencies();
-
-        for (var dependency : firstLevelDependencies) {
-            collectAllDependencies(dependency, allDependencies);
-        }
-
-        return allDependencies;
-    }
-
-    private void collectAllDependencies(ResolvedDependency dependency, Set<ResolvedDependency> collector) {
-        if (collector.add(dependency)) {
-            for (var child : dependency.getChildren()) {
-                collectAllDependencies(child, collector);
-            }
+    private record ProvidedArtifact(Artifact artifact, Set<String> capabilities, Map<String, String> attributes) {
+        static ProvidedArtifact of(ArtifactMetadata metadata) {
+            var attributes = DependencyRequests.values(metadata.attributes());
+            attributes
+                    .keySet()
+                    .removeIf(key -> key.equals("artifactType")
+                            || key.equals("org.gradle.status")
+                            || key.startsWith("org.jenkinsci.gradle.plugins.jpi2.plugin."));
+            var capabilities = metadata.capabilities().stream()
+                    .map(capability -> capability.substring(0, capability.lastIndexOf(':')))
+                    .collect(Collectors.toSet());
+            return new ProvidedArtifact(Artifact.of(metadata.artifact()), capabilities, Map.copyOf(attributes));
         }
     }
 
-    @NotNull
-    private Set<ResolvedDependency> getAllJpiPluginTransitiveDependencies(
-            Set<ResolvedDependency> resolvedDependencies) {
-        var allTransitives = new HashSet<ResolvedDependency>();
+    private boolean selects(Dependency dependency, ResolvedArtifact artifact) {
+        if (!(dependency instanceof ModuleDependency module)
+                || module.getArtifacts().isEmpty()) return true;
+        return module.getArtifacts().stream()
+                .anyMatch(request -> Objects.equals(
+                                request.getName() == null ? dependency.getName() : request.getName(),
+                                artifact.getName())
+                        && Objects.toString(request.getClassifier(), "")
+                                .equals(Objects.toString(artifact.getClassifier(), ""))
+                        && Objects.equals(
+                                request.getExtension() == null ? request.getType() : request.getExtension(),
+                                artifact.getExtension()));
+    }
 
-        for (var dependency : resolvedDependencies) {
-            if (isJpiPluginDependency(dependency)) {
-                for (var child : dependency.getChildren()) {
-                    collectAllDependencies(child, allTransitives);
-                }
-            }
+    private boolean isLocalPlugin(ResolvedDependencyResult edge) {
+        if (!(edge.getSelected().getId() instanceof ProjectComponentIdentifier local)) return false;
+        var type = edge.getResolvedVariant().getAttributes().getAttribute(ARTIFACT_TYPE_ATTRIBUTE);
+        if (type != null || !DependencyRequests.legacyPluginVariant(edge)) return false;
+        var owner = (ProjectComponentIdentifier)
+                configuration.getIncoming().getResolutionResult().getRoot().getId();
+        if (!local.getBuild().equals(owner.getBuild())) return false;
+        var candidate = project.getRootProject().findProject(local.getProjectPath());
+        return candidate != null && candidate.getTasks().getNames().contains(V2JpiPlugin.JPI_TASK);
+    }
+
+    private synchronized Configuration resolutionTemplate() {
+        if (resolutionTemplate == null) {
+            configuration.getIncoming().getResolutionResult().getAllComponents();
+            resolutionTemplate = configuration.copyRecursive();
+            resolutionTemplate.getResolutionStrategy();
         }
-
-        return allTransitives;
+        return resolutionTemplate;
     }
 
-    private boolean isJpiPluginDependency(ResolvedDependency dependency) {
-        return dependency.getModuleArtifacts().stream()
-                .anyMatch(artifact -> "jpi".equals(artifact.getExtension()) || "hpi".equals(artifact.getExtension()));
-    }
-
-    private boolean matches(ResolvedDependency dependency, Dependency reqDep, Map<String, String> projectPathMap) {
-        if (reqDep instanceof ProjectDependency projectDependency) {
-            var key = (projectDependency.getGroup() == null ? "" : projectDependency.getGroup()) + ":"
-                    + projectDependency.getName();
-            var projectPath = projectPathMap.get(key);
-
-            if (projectPath == null) {
-                return false;
-            }
-
-            var dependencyProject = project.getRootProject().getAllprojects().stream()
-                    .filter(it -> it.getPath().equals(projectPath))
-                    .findFirst();
-
-            assert dependencyProject.isPresent();
-
-            if (!dependencyProject.get().getTasks().getNames().contains("jpi")) {
-                return Objects.equals(reqDep.getGroup(), dependency.getModuleGroup())
-                        && reqDep.getName().equals(dependency.getModuleName());
-            }
-            return false;
-        } else if (reqDep instanceof ModuleDependency moduleDependency) {
-            return Objects.equals(moduleDependency.getGroup(), dependency.getModuleGroup())
-                    && Objects.equals(moduleDependency.getName(), dependency.getModuleName());
+    private Dependency providerRoot(Dependency request, ResolvedDependencyResult edge) {
+        var selected = edge.getSelected();
+        ModuleDependency root;
+        var owner = (ProjectComponentIdentifier)
+                configuration.getIncoming().getResolutionResult().getRoot().getId();
+        if (selected.getId() instanceof ProjectComponentIdentifier local
+                && local.getBuild().equals(owner.getBuild())) {
+            root = (ModuleDependency) project.getDependencies().project(Map.of("path", local.getProjectPath()));
         } else {
-            return false;
+            var id = selected.getModuleVersion();
+            root = (ModuleDependency)
+                    project.getDependencies().create(id.getGroup() + ":" + id.getName() + ":" + id.getVersion());
+            ((ExternalModuleDependency) root).version(version -> version.strictly(id.getVersion()));
         }
+        if (request instanceof ModuleDependency original) {
+            root.setTransitive(original.isTransitive());
+            root.setTargetConfiguration(original.getTargetConfiguration());
+            original.getExcludeRules().forEach(rule -> {
+                var exclude = new HashMap<String, String>();
+                if (rule.getGroup() != null) exclude.put("group", rule.getGroup());
+                if (rule.getModule() != null) exclude.put("module", rule.getModule());
+                root.exclude(exclude);
+            });
+            original.getAttributes()
+                    .keySet()
+                    .forEach(key -> copyAttribute(root.getAttributes(), original.getAttributes(), key));
+            original.getRequestedCapabilities()
+                    .forEach(capability -> root.capabilities(
+                            handler -> handler.requireCapability(capability.getGroup() + ":" + capability.getName()
+                                    + (capability.getVersion() == null ? "" : ":" + capability.getVersion()))));
+            original.getArtifacts()
+                    .forEach(artifact -> root.artifact(copy -> {
+                        copy.setName(artifact.getName());
+                        copy.setType(artifact.getType());
+                        copy.setExtension(artifact.getExtension());
+                        copy.setClassifier(artifact.getClassifier());
+                        copy.setUrl(artifact.getUrl());
+                    }));
+        }
+        return root;
     }
 
-    private record Variant(ComponentIdentifier component, ResolvedVariantResult variant) {
-        static Variant of(ResolvedDependencyResult dependency) {
-            return new Variant(dependency.getSelected().getId(), dependency.getResolvedVariant());
-        }
+    private Configuration providerGraph(List<? extends Dependency> roots) {
+        // Installed plugins supply their own graph, independent of consumer library upgrades.
+        var graph = project.getConfigurations()
+                .detachedConfiguration(roots.stream().map(Dependency::copy).toArray(Dependency[]::new));
+        graph.setTransitive(configuration.isTransitive());
+        configuration.getExcludeRules().forEach(rule -> {
+            var exclude = new HashMap<String, String>();
+            if (rule.getGroup() != null) exclude.put("group", rule.getGroup());
+            if (rule.getModule() != null) exclude.put("module", rule.getModule());
+            graph.exclude(exclude);
+        });
+        return graph;
     }
 
-    private static void collectPluginEdges(
-            Collection<? extends DependencyResult> dependencies,
-            Set<ComponentIdentifier> plugins,
-            Set<ResolvedDependencyResult> pluginEdges,
-            Set<Variant> visited) {
-        for (var edge : dependencies) {
-            if (edge.isConstraint()
-                    || !(edge instanceof ResolvedDependencyResult dependency)
-                    || !visited.add(Variant.of(dependency))) {
-                continue;
-            }
-            if (plugins.contains(dependency.getSelected().getId())) {
-                pluginEdges.add(dependency);
-            }
-            collectPluginEdges(
-                    dependency.getSelected().getDependenciesForVariant(dependency.getResolvedVariant()),
-                    plugins,
-                    pluginEdges,
-                    visited);
-        }
+    private Configuration resolutionGraph(List<? extends Dependency> requests) {
+        var graph = resolutionTemplate().copyRecursive(dependency -> false);
+        requests.stream().map(Dependency::copy).forEach(graph.getDependencies()::add);
+        return graph;
     }
 
-    private static void collectBundledComponents(
-            ResolvedDependencyResult dependency, Set<ComponentIdentifier> bundled, Set<Variant> visited) {
-        if (!visited.add(Variant.of(dependency))) {
-            return;
-        }
-        var component = dependency.getSelected();
-        bundled.add(component.getId());
-        component.getDependenciesForVariant(dependency.getResolvedVariant()).stream()
-                .filter(edge -> !edge.isConstraint())
-                .filter(ResolvedDependencyResult.class::isInstance)
-                .map(ResolvedDependencyResult.class::cast)
-                .forEach(child -> collectBundledComponents(child, bundled, visited));
+    private static <T> void copyAttribute(AttributeContainer target, AttributeContainer source, Attribute<T> key) {
+        target.attribute(key, source.getAttribute(key));
     }
 
-    private static void collectProvidedComponents(
-            ResolvedDependencyResult dependency,
-            Set<ComponentIdentifier> coreProvided,
-            Set<ComponentIdentifier> plugins,
-            Set<ComponentIdentifier> provided,
-            Set<Variant> visited) {
-        if (!visited.add(Variant.of(dependency))) {
-            return;
+    private record Selection(Configuration libraries, List<ArtifactMetadata> artifacts, List<Configuration> graphs) {}
+
+    private record Artifact(String group, String module, String name, String classifier, String extension) {
+        static Artifact of(ResolvedArtifact artifact) {
+            var id = artifact.getModuleVersion().getId();
+            return new Artifact(
+                    id.getGroup(),
+                    id.getName(),
+                    artifact.getName(),
+                    Objects.toString(artifact.getClassifier(), ""),
+                    artifact.getExtension());
         }
-        var component = dependency.getSelected();
-        provided.add(component.getId());
-        component.getDependenciesForVariant(dependency.getResolvedVariant()).stream()
-                .filter(edge -> !edge.isConstraint())
-                .filter(ResolvedDependencyResult.class::isInstance)
-                .map(ResolvedDependencyResult.class::cast)
-                .filter(child -> !plugins.contains(component.getId())
-                        || !coreProvided.contains(child.getSelected().getId()))
-                .forEach(child -> collectProvidedComponents(child, coreProvided, plugins, provided, visited));
     }
 }

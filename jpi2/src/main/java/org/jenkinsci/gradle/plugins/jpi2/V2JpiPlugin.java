@@ -3,11 +3,7 @@ package org.jenkinsci.gradle.plugins.jpi2;
 import static org.jenkinsci.gradle.plugins.jpi2.ArtifactType.ARTIFACT_TYPE_ATTRIBUTE;
 
 import java.io.File;
-import java.util.Comparator;
-import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
-import java.util.List;
-import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -17,7 +13,7 @@ import org.gradle.api.Task;
 import org.gradle.api.artifacts.Configuration;
 import org.gradle.api.artifacts.Dependency;
 import org.gradle.api.artifacts.ProjectDependency;
-import org.gradle.api.artifacts.result.ResolvedDependencyResult;
+import org.gradle.api.artifacts.component.ProjectComponentIdentifier;
 import org.gradle.api.attributes.Category;
 import org.gradle.api.attributes.Usage;
 import org.gradle.api.file.Directory;
@@ -181,7 +177,8 @@ public class V2JpiPlugin implements Plugin<Project> {
                     task.setGroup(BasePlugin.BUILD_GROUP);
                     task.setDescription("Generates optional Jenkins manifest attributes.");
                     task.getInspectionDirectories().from(main.getOutput());
-                    task.getPluginDependencies().set(project.provider(() -> resolvePluginDependencies(defaultRuntime)));
+                    task.getPluginDependencies()
+                            .set(project.provider(() -> resolvePluginDependencies(project, defaultRuntime)));
                     task.getOutputFile()
                             .set(project.getLayout().getBuildDirectory().file("jenkins-manifests/optional.mf"));
                 });
@@ -217,6 +214,8 @@ public class V2JpiPlugin implements Plugin<Project> {
                         .toList();
             }));
         });
+        defaultRuntime.getOutgoing().artifact(jpiTask);
+        PluginVariantMetadata.configure(project, extension, jpiTask);
         jpiTask.configure(war -> {
             war.getManifest()
                     .from(
@@ -282,17 +281,6 @@ public class V2JpiPlugin implements Plugin<Project> {
         final var launchDir = WorkDirectorySettings.getLaunchDir(project);
         final var prepareServer = createPrepareServerTask(project, workDir, defaultRuntime, jpiTask);
         final var prepareRun = createPrepareRunTask(project, workDir, defaultRuntime, generateHpl);
-
-        project.getGradle().projectsEvaluated(gradle -> {
-            var projectByPath = project.getRootProject().getAllprojects().stream()
-                    .collect(Collectors.toMap(Project::getPath, it -> it));
-            var projectDependencies = getProjectDependencies(runtimeClasspath, projectByPath);
-            configureProjectDependencyJpis(
-                    prepareServer, getProjectDependencyJpis(projectDependencies, extension.getArchiveExtension()));
-            configureProjectDependencyTasks(
-                    prepareRun, getProjectDependencyTasks(projectDependencies, GenerateHplTask.TASK_NAME));
-            wireUpstreamJpiReferencedFiles(project, projectDependencies);
-        });
 
         project.getTasks()
                 .register(
@@ -366,6 +354,15 @@ public class V2JpiPlugin implements Plugin<Project> {
 
         ServerVerificationConfigurer.configure(
                 project, serverTaskClasspath, prepareServer, prepareRun, main, runtimeClasspathArtifacts);
+        project.getTasks()
+                .named(
+                        "testHplRun",
+                        TestServerTask.class,
+                        task -> task.getReferencedFiles()
+                                .from(project.provider(
+                                        () -> ServerPluginDependencies.hplTasks(project, defaultRuntime).stream()
+                                                .map(provider -> provider.get().getLibraries())
+                                                .collect(Collectors.toList()))));
     }
 
     private static boolean isPackagingTask(Object dependency) {
@@ -425,99 +422,7 @@ public class V2JpiPlugin implements Plugin<Project> {
                         new ConfigurePrepareRunAction(hplTaskProvider, workDir, defaultRuntime));
     }
 
-    private static void configureProjectDependencyTasks(
-            TaskProvider<Sync> prepareTask, List<TaskProvider<?>> projectDependencyTasks) {
-        prepareTask.configure(sync -> projectDependencyTasks.forEach(sync::from));
-    }
-
-    /**
-     * Wire each upstream JPI project dependency's {@code main} source set classes / resources
-     * into this project's {@code testHplRun} {@code referencedFiles}. Upstream {@code .hpl}
-     * manifests only reference paths to those directories, so without this the consumer's
-     * {@code testHplRun} cache would not invalidate when an upstream class's content changes.
-     */
-    private static void wireUpstreamJpiReferencedFiles(
-            @NotNull Project project, @NotNull List<Project> projectDependencies) {
-        var hplProjectDeps = projectDependencies.stream()
-                .filter(dep -> dep.getTasks().getNames().contains(GenerateHplTask.TASK_NAME))
-                .toList();
-        if (hplProjectDeps.isEmpty()) {
-            return;
-        }
-        project.getTasks().named("testHplRun", TestServerTask.class, task -> {
-            for (var dep : hplProjectDeps) {
-                task.getReferencedFiles()
-                        .from(dep.getTasks()
-                                .named(GenerateHplTask.TASK_NAME, GenerateHplTask.class)
-                                .map(GenerateHplTask::getLibraries));
-            }
-        });
-    }
-
-    private static void configureProjectDependencyJpis(
-            TaskProvider<Sync> prepareTask, List<TaskWithRename> projectDependencyJpis) {
-        prepareTask.configure(sync -> projectDependencyJpis.forEach(
-                task -> sync.from(task.getTaskProvider(), spec -> spec.rename(task.getRenameTransformer()))));
-    }
-
-    @NotNull
-    private static List<TaskProvider<?>> getProjectDependencyTasks(List<Project> projectDependencies, String taskName) {
-        return projectDependencies.stream()
-                .filter(it -> it.getTasks().getNames().contains(taskName))
-                .sorted(Comparator.comparing(Project::getName))
-                .map(it -> it.getTasks().named(taskName))
-                .collect(Collectors.toList());
-    }
-
-    @NotNull
-    private static List<TaskWithRename> getProjectDependencyJpis(
-            List<Project> projectDependencies, Provider<String> targetExtension) {
-        return projectDependencies.stream()
-                .filter(it -> it.getTasks().getNames().contains(JPI_TASK))
-                .sorted(Comparator.comparing(Project::getName))
-                .map(it -> new TaskWithRename(
-                        it.getTasks().named(JPI_TASK),
-                        new PluginArchiveRenamer(
-                                it.getTasks().named(JPI_TASK, War.class).flatMap(War::getArchiveFileName),
-                                it.getExtensions()
-                                        .getByType(JenkinsPluginExtension.class)
-                                        .getPluginId(),
-                                targetExtension)))
-                .collect(Collectors.toList());
-    }
-
-    @NotNull
-    private static List<Project> getProjectDependencies(
-            Configuration runtimeClasspath, Map<String, Project> projectByPath) {
-        Map<String, Project> projectsByPath = new LinkedHashMap<>();
-        collectProjectDependencies(runtimeClasspath, projectByPath, projectsByPath, new LinkedHashSet<>());
-        return List.copyOf(projectsByPath.values());
-    }
-
-    private static void collectProjectDependencies(
-            Configuration configuration,
-            Map<String, Project> projectByPath,
-            Map<String, Project> projectsByPath,
-            Set<String> visitedProjectPaths) {
-        configuration.getAllDependencies().withType(ProjectDependency.class).forEach(projectDependency -> {
-            var dependencyProjectPath = getProjectDependencyPath(projectDependency);
-            var dependencyProject = dependencyProjectPath == null ? null : projectByPath.get(dependencyProjectPath);
-            if (dependencyProject == null || !visitedProjectPaths.add(dependencyProject.getPath())) {
-                return;
-            }
-
-            projectsByPath.put(dependencyProject.getPath(), dependencyProject);
-
-            var dependencyRuntimeClasspath =
-                    dependencyProject.getConfigurations().findByName("runtimeClasspath");
-            if (dependencyRuntimeClasspath != null) {
-                collectProjectDependencies(
-                        dependencyRuntimeClasspath, projectByPath, projectsByPath, visitedProjectPaths);
-            }
-        });
-    }
-
-    private static String getProjectDependencyPath(ProjectDependency projectDependency) {
+    static String getProjectDependencyPath(ProjectDependency projectDependency) {
         try {
             var getPath = projectDependency.getClass().getMethod("getPath");
             var projectPath = getPath.invoke(projectDependency);
@@ -591,18 +496,46 @@ public class V2JpiPlugin implements Plugin<Project> {
     }
 
     @Nullable
-    static String resolvePluginDependencies(@NotNull Configuration defaultRuntime) {
-        var rootDependencies =
-                defaultRuntime.getIncoming().getResolutionResult().getRoot().getDependencies();
-
-        var pluginDependencies = rootDependencies.stream()
-                .filter(it -> !it.isConstraint())
-                .filter(it -> it instanceof ResolvedDependencyResult)
-                .map(it -> ((ResolvedDependencyResult) it))
-                .filter(it -> it.getResolvedVariant().getDisplayName().equals(HpiMetadataRule.DEFAULT_RUNTIME_VARIANT))
-                .map(it -> it.getSelected().getModuleVersion())
+    static String resolvePluginDependencies(@NotNull Project project, @NotNull Configuration defaultRuntime) {
+        var pluginArtifacts = ArtifactMetadata.read(defaultRuntime);
+        var pluginDependencies = DependencyRequests.plugins(defaultRuntime).stream()
+                .map(it -> {
+                    // Project graph variants expose configuration attributes; artifact
+                    // variants also carry the producer's outgoing Jenkins identity.
+                    var attributes = pluginArtifacts.stream()
+                            .filter(metadata -> metadata.artifact()
+                                    .getId()
+                                    .getComponentIdentifier()
+                                    .equals(it.getSelected().getId()))
+                            .filter(metadata -> metadata.matches(it.getResolvedVariant()))
+                            .filter(metadata -> metadata.pluginArchive(pluginArtifacts))
+                            .map(ArtifactMetadata::attributes)
+                            .findFirst()
+                            .orElse(it.getResolvedVariant().getAttributes());
+                    var id = attributes.getAttribute(PluginVariantMetadata.PLUGIN_ID);
+                    var version = PluginVariantMetadata.version(project, attributes);
+                    var module = it.getSelected().getModuleVersion();
+                    if (id != null && version != null) return id + ":" + version;
+                    if (it.getSelected().getId() instanceof ProjectComponentIdentifier local) {
+                        var owner = (ProjectComponentIdentifier) defaultRuntime
+                                .getIncoming()
+                                .getResolutionResult()
+                                .getRoot()
+                                .getId();
+                        if (local.getBuild().equals(owner.getBuild())) {
+                            var producer = project.getRootProject().findProject(local.getProjectPath());
+                            var extension = producer == null
+                                    ? null
+                                    : producer.getExtensions().findByType(JenkinsPluginExtension.class);
+                            if (extension != null)
+                                return extension.getPluginId().get() + ":"
+                                        + extension.getEffectiveVersion().get();
+                        }
+                    }
+                    return module == null ? null : module.getName() + ":" + module.getVersion();
+                })
                 .filter(Objects::nonNull)
-                .map(it -> it.getName() + ":" + it.getVersion())
+                .distinct()
                 .toList();
 
         return pluginDependencies.isEmpty() ? null : String.join(",", pluginDependencies);

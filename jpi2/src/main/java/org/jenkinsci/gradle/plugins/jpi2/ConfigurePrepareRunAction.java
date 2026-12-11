@@ -30,6 +30,6 @@ class ConfigurePrepareRunAction implements Action<Sync> {
         sync.from(hplTaskProvider);
 
         ServerPluginDependencies.configure(
-                sync, defaultRuntime, sync.getProject().provider(() -> JPI_EXTENSION));
+                sync, defaultRuntime, sync.getProject().provider(() -> JPI_EXTENSION), true);
     }
 }
