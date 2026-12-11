@@ -40,8 +40,18 @@ jobs:
           # A restored build cache could turn outcomes that tests assert on into FROM_CACHE.
           gradle-home-cache-excludes: |
             test-kit/caches/build-cache-1
+      - name: Check dependency retry behavior
+        run: node --test .github/scripts/gradle-with-retry.test.mjs
       - name: Test ${{ matrix.gradle_version }}
-        run: ./gradlew :jpi2:testGradle${{ steps.setup-gradle.outputs.gradle-version }}
+        id: gradle
+        run: node .github/scripts/gradle-with-retry.mjs :jpi2:testGradle${{ steps.setup-gradle.outputs.gradle-version }}
+      - name: Archive Gradle attempts
+        if: ${{ !cancelled() && (failure() || steps.gradle.outputs.retried == 'true') }}
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ${{ matrix.os }}-${{ matrix.gradle_version }}-gradle-attempts
+          path: ${{ runner.temp }}/gradle-retry/*.log
+          if-no-files-found: ignore
       - name: Archive Test Results on Failure
         uses: actions/upload-artifact@v7.0.2
         if: ${{ failure() }}
