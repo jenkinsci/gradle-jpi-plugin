@@ -229,6 +229,56 @@ jenkinsPlugin {
 ./gradlew hplRun -Pjpi2.workDir=/tmp/jenkins-dev
 ```
 
+To save disk space across worktrees, set `org.jenkinsci.gradle.jpi2.symlinkCachedPlugins=true` in the project's `gradle.properties`, or pass `-Porg.jenkinsci.gradle.jpi2.symlinkCachedPlugins=true` for one run.
+`server` and `hplRun` stage cached dependency archives as symlinks, including archives in `GRADLE_RO_DEP_CACHE`.
+Staging uses copies on Gradle versions before 8.3, when a link cannot be created, when the copy spec requests different permissions, or when the WAR bundles the same plugin and Jenkins may overwrite it at startup.
+If the launch WAR cannot be resolved or inspected, staging copies all archives to protect the shared cache.
+On Windows, symlink staging requires the account and filesystem to permit symbolic links; otherwise staging falls back to copies.
+Remove a staged symlink before modifying or replacing the archive at that path.
+Writing through the link can overwrite the shared Gradle cache entry.
+Jenkins still extracts plugins into its own work directory.
+
+To load all packaged plugins into memory instead of extracting them, set `org.jenkinsci.gradle.jpi2.inMemoryPlugins=true` in `gradle.properties`, or pass it with `-P`:
+
+```shell
+./gradlew server -Porg.jenkinsci.gradle.jpi2.inMemoryPlugins=true
+```
+
+The value can also select plugins by their manifest short names:
+
+| Value | Plugins loaded in memory |
+| --- | --- |
+| `true` or `*` | All packaged plugins |
+| `false` (default) | None; use the default strategy |
+| `structs,cloudbees-folder` | Only the listed plugins |
+| `*,!bouncycastle-api` | All except `bouncycastle-api` |
+| `!bouncycastle-api` | All except `bouncycastle-api` |
+
+Entries are comma-separated, with optional surrounding whitespace.
+Plugin names are literal and case-sensitive; `*` is the only wildcard.
+Exclusions take precedence regardless of order, and unselected plugins use the classic loader.
+The selector applies to each plugin individually; dependencies are selected independently.
+Quote selectors on the command line to protect `*` and `!` from shell expansion:
+
+```shell
+./gradlew server '-Porg.jenkinsci.gradle.jpi2.inMemoryPlugins=*,!bouncycastle-api'
+```
+
+This opt-in setting configures `server` and `hplRun` with `-Dhudson.PluginStrategy=hudson.InMemoryPluginStrategy`.
+It passes the selection as `-Dhudson.InMemoryPluginStrategy.plugins=...`.
+The nested builds launched by `testServer` and `testHplRun` inherit the setting.
+It requires a Jenkins WAR containing `hudson.InMemoryPluginStrategy`, currently proposed in [Jenkins PR #28075](https://github.com/jenkinsci/jenkins/pull/28075).
+The setting does not download or select a compatible WAR automatically.
+Older Jenkins versions may log a warning and fall back to the classic strategy if the class is unavailable.
+An explicit `hudson.PluginStrategy` system property configured on a launch task overrides this setting.
+
+In-memory loading trades plugin extraction on disk for additional JVM heap usage.
+HPL plugins and plugin directories still use the classic loader.
+Exclude plugins that require filesystem paths to bundled files or nested JAR manifest `Class-Path` entries.
+For example, `bouncycastle-api` currently requires a filesystem path to its bundled JARs.
+Use a fresh work directory when comparing disk usage, since existing extracted files are not removed.
+The setting can be combined with `org.jenkinsci.gradle.jpi2.symlinkCachedPlugins=true` to avoid copying cached archives and extracting the selected packaged plugins.
+
 `testServer` and `testHplRun` always launch Jenkins with a temporary work directory so they can run safely in parallel.
 Those temporary directories are deleted after the task finishes.
 Set `jpi2.preserveTestWorkDir=true` if you want to keep them for debugging.

@@ -395,10 +395,10 @@ public class V2JpiPlugin implements Plugin<Project> {
             Provider<String> workDir,
             Configuration defaultRuntime,
             TaskProvider<War> jpiTaskProvider) {
-        return project.getTasks()
+        project.getTasks()
                 .register(
                         "prepareServer",
-                        Sync.class,
+                        StageServerPluginsTask.class,
                         new ConfigurePrepareServerAction(
                                 jpiTaskProvider,
                                 workDir,
@@ -410,6 +410,7 @@ public class V2JpiPlugin implements Plugin<Project> {
                                 project.getExtensions()
                                         .getByType(JenkinsPluginExtension.class)
                                         .getArchiveExtension()));
+        return project.getTasks().named("prepareServer", Sync.class);
     }
 
     @NotNull
@@ -418,11 +419,12 @@ public class V2JpiPlugin implements Plugin<Project> {
             Provider<String> workDir,
             Configuration defaultRuntime,
             TaskProvider<GenerateHplTask> hplTaskProvider) {
-        return project.getTasks()
+        project.getTasks()
                 .register(
                         "prepareRun",
-                        Sync.class,
+                        StageServerPluginsTask.class,
                         new ConfigurePrepareRunAction(hplTaskProvider, workDir, defaultRuntime));
+        return project.getTasks().named("prepareRun", Sync.class);
     }
 
     private static void configureProjectDependencyTasks(

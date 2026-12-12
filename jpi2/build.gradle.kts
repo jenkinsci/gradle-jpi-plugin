@@ -20,6 +20,7 @@ dependencies {
     testImplementation(testFixtures(project(":core")))
     testImplementation(platform(libs.junit5.bom))
     testImplementation(libs.junit5.api)
+    testImplementation("org.junit.jupiter:junit-jupiter-params")
     testImplementation(libs.assertj.core)
     testImplementation(libs.awaitility)
     testImplementation(libs.commons.io)

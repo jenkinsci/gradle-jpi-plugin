@@ -149,6 +149,12 @@ final class ServerVerificationConfigurer {
             task.getDryRun().set(startParameter.isDryRun());
             task.getSystemProperties().set(startParameter.getSystemPropertiesArgs());
             task.getProjectProperties().set(startParameter.getProjectProperties());
+            task.getInputs()
+                    .property(ServerAction.IN_MEMORY_PLUGINS_PROPERTY, ServerAction.inMemoryPluginSelection(project));
+            task.getInputs()
+                    .property(
+                            StageServerPluginsTask.SYMLINK_CACHED_PLUGINS_PROPERTY,
+                            StageServerPluginsTask.symlinkCachedPluginsEnabled(project));
             task.getServerTaskPath().set(isRootProject ? taskSuffix : projectPath + taskSuffix);
             task.getSuccessMarker()
                     .set(project.getLayout().getBuildDirectory().file("test-server/" + taskName + ".success"));
