@@ -517,7 +517,7 @@ public class V2JpiPlugin implements Plugin<Project> {
         });
     }
 
-    private static String getProjectDependencyPath(ProjectDependency projectDependency) {
+    static String getProjectDependencyPath(ProjectDependency projectDependency) {
         try {
             var getPath = projectDependency.getClass().getMethod("getPath");
             var projectPath = getPath.invoke(projectDependency);
@@ -599,7 +599,7 @@ public class V2JpiPlugin implements Plugin<Project> {
                 .filter(it -> !it.isConstraint())
                 .filter(it -> it instanceof ResolvedDependencyResult)
                 .map(it -> ((ResolvedDependencyResult) it))
-                .filter(it -> it.getResolvedVariant().getDisplayName().equals(HpiMetadataRule.DEFAULT_RUNTIME_VARIANT))
+                .filter(it -> HpiMetadataRule.isPluginVariant(it.getResolvedVariant()))
                 .map(it -> it.getSelected().getModuleVersion())
                 .filter(Objects::nonNull)
                 .map(it -> it.getName() + ":" + it.getVersion())

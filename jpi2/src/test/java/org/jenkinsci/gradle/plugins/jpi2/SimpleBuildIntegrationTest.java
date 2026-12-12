@@ -1,6 +1,7 @@
 package org.jenkinsci.gradle.plugins.jpi2;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 
 import java.io.File;
 import java.io.IOException;
@@ -9,8 +10,10 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.time.Duration;
 import java.util.concurrent.TimeUnit;
 import java.util.jar.Manifest;
+import java.util.regex.Pattern;
 import org.gradle.testkit.runner.GradleRunner;
 import org.gradle.testkit.runner.TaskOutcome;
 import org.jenkinsci.gradle.plugins.jpi.IntegrationTestHelper;
@@ -306,6 +309,38 @@ class SimpleBuildIntegrationTest extends V2IntegrationTestBase {
 
         assertThat(ith.inProjectDir("custom-work/plugins/test-plugin.hpl")).exists();
         assertThat(ith.inProjectDir("work/plugins/test-plugin.hpl")).doesNotExist();
+    }
+
+    @Test
+    @Timeout(value = 5, unit = TimeUnit.MINUTES)
+    void testServerStopsTheSingleUseGradleDaemonBeforeReturningSuccess() throws Exception {
+        var ith = new IntegrationTestHelper(tempDir, "8.14");
+        configureSimpleBuildForVerification(ith);
+        Files.writeString(ith.inProjectDir("build.gradle.kts").toPath(), """
+                tasks.named<org.jenkinsci.gradle.plugins.jpi2.TestServerTask>("testServer") {
+                    serverTaskPath.set(":containmentProbe")
+                }
+                tasks.register("containmentProbe") {
+                    doLast {
+                        println("CONTAINED_GRADLE_PID=" + ProcessHandle.current().pid())
+                        println("Jenkins is fully up and running")
+                        Thread.sleep(60000)
+                    }
+                }
+                """, StandardOpenOption.APPEND);
+
+        var result = ith.gradleRunner()
+                .withArguments("testServer", "-DtestServer.timeoutSeconds=90")
+                .build();
+        var pid = Pattern.compile("CONTAINED_GRADLE_PID=(\\d+)").matcher(result.getOutput());
+        assertThat(pid.find()).as(result.getOutput()).isTrue();
+        await().atMost(Duration.ofSeconds(15))
+                .untilAsserted(() -> assertThat(ProcessHandle.of(Long.parseLong(pid.group(1)))
+                                .map(handle -> JenkinsLaunchProcess.isRunning(
+                                        handle,
+                                        System.getProperty("os.name").equals("Linux") ? Path.of("/proc") : null))
+                                .orElse(false))
+                        .isFalse());
     }
 
     @Test

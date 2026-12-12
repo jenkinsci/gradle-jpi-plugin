@@ -34,8 +34,13 @@ final class ServerPluginDependencies {
     }
 
     private static List<ResolvedArtifact> pluginArtifacts(Configuration configuration) {
+        var pluginArtifacts = configuration.getIncoming().getArtifacts().getArtifacts().stream()
+                .filter(artifact -> HpiMetadataRule.isPluginVariant(artifact.getVariant()))
+                .map(artifact -> artifact.getId())
+                .collect(Collectors.toSet());
         return configuration.getResolvedConfiguration().getResolvedArtifacts().stream()
-                .filter(artifact -> HpiMetadataRule.PLUGIN_PACKAGINGS.contains(artifact.getExtension()))
+                .filter(artifact -> pluginArtifacts.contains(artifact.getId())
+                        || HpiMetadataRule.PLUGIN_PACKAGINGS.contains(artifact.getExtension()))
                 .sorted(Comparator.comparing(ResolvedArtifact::getName))
                 .toList();
     }

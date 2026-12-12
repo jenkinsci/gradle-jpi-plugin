@@ -7,6 +7,7 @@ import java.nio.file.Files;
 import java.util.List;
 import java.util.jar.Attributes;
 import java.util.jar.Manifest;
+import java.util.regex.Pattern;
 import java.util.stream.Stream;
 import org.gradle.api.DefaultTask;
 import org.gradle.api.GradleException;
@@ -128,16 +129,12 @@ public abstract class GenerateOptionalJenkinsManifestTask extends DefaultTask {
     }
 
     record ExtensionEntry(String dynamicLoadable) {
+        private static final Pattern DYNAMIC_LOADABLE =
+                Pattern.compile("(?:\\{|,)\\s*dynamicLoadable\\s*=\\s*(YES|NO|MAYBE)(?=\\s*(?:,|}|$))");
+
         static ExtensionEntry parse(String line) {
-            int marker = line.indexOf("dynamicLoadable=");
-            if (marker < 0) {
-                return new ExtensionEntry("MAYBE");
-            }
-            // SezPoz currently emits entries like `com.example.Extension{dynamicLoadable=YES}`.
-            int start = marker + "dynamicLoadable=".length();
-            int end = line.indexOf('}', start);
-            return new ExtensionEntry(
-                    line.substring(start, end < 0 ? line.length() : end).trim());
+            var match = DYNAMIC_LOADABLE.matcher(line);
+            return new ExtensionEntry(match.find() ? match.group(1) : "MAYBE");
         }
     }
 }
