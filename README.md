@@ -229,6 +229,16 @@ jenkinsPlugin {
 ./gradlew hplRun -Pjpi2.workDir=/tmp/jenkins-dev
 ```
 
+To save disk space across worktrees, set `org.jenkinsci.gradle.jpi2.symlinkCachedPlugins=true`
+in the project's `gradle.properties`, or pass `-Porg.jenkinsci.gradle.jpi2.symlinkCachedPlugins=true`
+for one run.
+`server` and `hplRun` stage cached dependency archives as symlinks, including archives in
+`GRADLE_RO_DEP_CACHE`. Staging uses copies on Gradle versions before 8.3, when a link cannot
+be created, or when the copy spec requests different permissions. Remove a staged symlink
+before modifying or replacing the archive at that path. Writing through the link can overwrite
+the shared Gradle cache entry.
+Jenkins still extracts plugins into its own work directory.
+
 `testServer` and `testHplRun` always launch Jenkins with a temporary work directory so they can run safely in parallel.
 Those temporary directories are deleted after the task finishes.
 Set `jpi2.preserveTestWorkDir=true` if you want to keep them for debugging.

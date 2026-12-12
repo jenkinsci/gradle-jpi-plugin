@@ -4,7 +4,6 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import java.util.ArrayList;
 import org.gradle.api.DefaultTask;
-import org.gradle.api.tasks.Sync;
 import org.gradle.testfixtures.ProjectBuilder;
 import org.junit.jupiter.api.Test;
 
@@ -25,7 +24,7 @@ class ConfigurePrepareServerActionTest {
         var prepareServer = project.getTasks()
                 .register(
                         "prepareServer",
-                        Sync.class,
+                        StageServerPluginsTask.class,
                         new ConfigurePrepareServerAction(
                                 jpiTask,
                                 project.provider(() -> "build/jenkins"),
@@ -52,7 +51,7 @@ class ConfigurePrepareServerActionTest {
         var task = project.getTasks()
                 .register(
                         "prepareRun",
-                        Sync.class,
+                        StageServerPluginsTask.class,
                         new ConfigurePrepareRunAction(hpl, project.provider(() -> "build/jenkins"), runtime));
 
         assertThat(task.get()).isNotNull();
