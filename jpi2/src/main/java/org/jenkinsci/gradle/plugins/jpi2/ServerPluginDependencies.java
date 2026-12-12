@@ -8,18 +8,18 @@ import org.gradle.api.Transformer;
 import org.gradle.api.artifacts.Configuration;
 import org.gradle.api.artifacts.ResolvedArtifact;
 import org.gradle.api.provider.Provider;
-import org.gradle.api.tasks.Sync;
 
 /** Wires server plugin archives without resolving them during task configuration. */
 final class ServerPluginDependencies {
     private ServerPluginDependencies() {}
 
-    static void configure(Sync sync, Configuration configuration, Provider<String> targetExtension) {
+    static void configure(StageServerPluginsTask sync, Configuration configuration, Provider<String> targetExtension) {
         var project = sync.getProject();
         // Older configuration-cache codecs cannot restore providers holding resolved-artifact objects.
-        var files = project.files(project.provider(() -> pluginArtifacts(configuration).stream()
+        var artifactFiles = project.provider(() -> pluginArtifacts(configuration).stream()
                 .map(ResolvedArtifact::getFile)
-                .collect(Collectors.toList())));
+                .collect(Collectors.toList()));
+        var files = project.files(artifactFiles);
         // Plain artifact files lose the producer tasks of project dependencies.
         files.builtBy(configuration);
         var names = project.provider(() -> pluginArtifacts(configuration).stream()
@@ -30,7 +30,9 @@ final class ServerPluginDependencies {
                                         artifact.getModuleVersion().getId().getVersion(),
                                         "jpi")
                                 .transform(artifact.getFile().getName())))));
-        sync.from(files, spec -> spec.rename(new PluginRenamer(names, targetExtension)));
+        var renamer = new PluginRenamer(names, targetExtension);
+        sync.from(files, spec -> spec.rename(renamer));
+        sync.configureCachedPlugins(artifactFiles);
     }
 
     private static List<ResolvedArtifact> pluginArtifacts(Configuration configuration) {
