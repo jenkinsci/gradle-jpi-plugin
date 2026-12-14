@@ -36,7 +36,6 @@ mockito-core = { module = "org.mockito:mockito-core", version.ref = "mockito" }
 nebula-release-plugin = { module = "com.netflix.nebula.release:com.netflix.nebula.release.gradle.plugin", version.ref = "nebula-release" }
 
 [plugins]
-distribution-sha = { id = "com.github.sghill.distribution-sha", version = "0.4.0" }
 plugin-publish = { id = "com.gradle.plugin-publish", version = "2.2.1" }
 spotless = { id = "com.diffplug.spotless", version.ref = "spotless" }
 test-logger = { id = "com.adarshr.test-logger", version = "4.0.0" }

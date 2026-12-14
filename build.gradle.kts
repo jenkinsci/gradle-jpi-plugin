@@ -4,7 +4,6 @@ buildscript {
     }
 }
 plugins {
-    alias(libs.plugins.distribution.sha)
     alias(libs.plugins.test.logger) apply false
     alias(libs.plugins.test.retry) apply false
     alias(libs.plugins.spotless)
