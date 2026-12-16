@@ -42,6 +42,9 @@ jobs:
             test-kit/caches/build-cache-1
       - name: Test ${{ matrix.gradle_version }}
         run: ./gradlew :jpi2:testGradle${{ steps.setup-gradle.outputs.gradle-version }}
+      - name: Test cached plugin staging on Gradle 8.2.1
+        if: matrix.os == 'ubuntu-latest' && matrix.gradle_version == '8.14.3'
+        run: ./gradlew :jpi2:testGradle8.2.1onJava17 --tests '*ServerStagingIntegrationTest.copiesCachedPluginsBeforeGradle83'
       - name: Archive Test Results on Failure
         uses: actions/upload-artifact@v7.0.2
         if: ${{ failure() }}

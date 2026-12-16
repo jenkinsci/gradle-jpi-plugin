@@ -3,6 +3,7 @@ package org.jenkinsci.gradle.plugins.jpi2;
 import java.util.ArrayList;
 import java.util.List;
 import org.gradle.api.Action;
+import org.gradle.api.Project;
 import org.gradle.api.Task;
 import org.gradle.api.artifacts.Configuration;
 import org.gradle.api.provider.Provider;
@@ -15,6 +16,7 @@ import org.jetbrains.annotations.NotNull;
  */
 class ServerAction implements Action<JavaExec> {
     private static final String LAUNCH_DIR_PLACEHOLDER = "__jpi2_launch_directory__";
+    static final String IN_MEMORY_PLUGINS_PROPERTY = "org.jenkinsci.gradle.jpi2.inMemoryPlugins";
     private final Configuration serverTaskClasspath;
     private final Provider<String> workDir;
     private final Provider<String> serverPort;
@@ -41,6 +43,11 @@ class ServerAction implements Action<JavaExec> {
         spec.setStandardOutput(System.out);
         spec.setErrorOutput(System.err);
         spec.getMainClass().set("executable.Main");
+        var pluginSelection = inMemoryPluginSelection(spec.getProject()).get();
+        if (!pluginSelection.equals("false")) {
+            spec.getSystemProperties().putIfAbsent("hudson.PluginStrategy", "hudson.InMemoryPluginStrategy");
+            spec.systemProperty("hudson.InMemoryPluginStrategy.plugins", pluginSelection);
+        }
         var resolvedWorkDir = workDir.get();
         var args = new ArrayList<String>();
         args.addAll(List.of(
@@ -59,6 +66,16 @@ class ServerAction implements Action<JavaExec> {
         spec.dependsOn(prepareServer);
 
         spec.getOutputs().upToDateWhen(element -> false);
+    }
+
+    static Provider<String> inMemoryPluginSelection(Project project) {
+        return project.getProviders()
+                .gradleProperty(IN_MEMORY_PLUGINS_PROPERTY)
+                .map(String::trim)
+                .map(value -> value.equalsIgnoreCase("true")
+                        ? "*"
+                        : value.isEmpty() || value.equalsIgnoreCase("false") ? "false" : value)
+                .orElse("false");
     }
 
     private static final class ResolveLaunchDirectory implements Action<Task> {
