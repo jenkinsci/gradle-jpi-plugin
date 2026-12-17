@@ -8,6 +8,7 @@ import org.gradle.api.artifacts.ComponentMetadataDetails;
 import org.gradle.api.artifacts.ComponentMetadataRule;
 import org.gradle.api.artifacts.VariantMetadata;
 import org.gradle.api.artifacts.maven.PomModuleDescriptor;
+import org.gradle.api.artifacts.result.ResolvedVariantResult;
 import org.gradle.api.model.ObjectFactory;
 import org.jetbrains.annotations.NotNull;
 
@@ -28,6 +29,11 @@ abstract class HpiMetadataRule implements ComponentMetadataRule {
     /** @return the factory used to create artifact type attribute values */
     @Inject
     public abstract ObjectFactory getObjects();
+
+    static boolean isPluginVariant(ResolvedVariantResult variant) {
+        var type = variant.getAttributes().getAttribute(ArtifactType.ARTIFACT_TYPE_ATTRIBUTE);
+        return type != null && ArtifactType.DEFAULT.equals(type.getName());
+    }
 
     @Override
     public void execute(@NotNull ComponentMetadataContext componentMetadataContext) {

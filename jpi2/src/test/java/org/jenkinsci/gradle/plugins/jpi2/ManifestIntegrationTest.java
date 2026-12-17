@@ -177,7 +177,7 @@ class ManifestIntegrationTest extends V2IntegrationTestBase {
         writeJavaSource(ith, "com/example/plugin/NeverReloadable.java", /* language=java */ """
                 package com.example.plugin;
 
-                @hudson.Extension(dynamicLoadable = jenkins.YesNoMaybe.NO)
+                @hudson.Extension(dynamicLoadable = jenkins.YesNoMaybe.NO, optional = true, ordinal = 100)
                 public class NeverReloadable {
                 }
                 """);

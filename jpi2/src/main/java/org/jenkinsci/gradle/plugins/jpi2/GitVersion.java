@@ -20,6 +20,9 @@ public final class GitVersion {
 
     /**
      * Result of computing the Git-derived version (version string and full hash for file output).
+     *
+     * @param version the computed version string
+     * @param fullHash the full Git commit hash
      */
     public record VersionResult(String version, String fullHash) implements Serializable {}
 

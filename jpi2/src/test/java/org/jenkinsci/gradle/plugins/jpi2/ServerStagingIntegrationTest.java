@@ -198,8 +198,8 @@ class ServerStagingIntegrationTest extends V2IntegrationTestBase {
         assertThat(root.resolve("work/plugins/producer-2.0.0.jpi")).doesNotExist();
 
         Files.writeString(root.resolve("build.gradle.kts"), getBasePluginConfig());
-        runner.build();
-        assertThat(staged).doesNotExist();
+        var removed = runner.build();
+        assertThat(staged).as(removed.getOutput()).doesNotExist();
         assertThat(root.resolve("work/plugins/test-plugin." + (task.equals("prepareRun") ? "hpl" : "jpi")))
                 .exists();
     }

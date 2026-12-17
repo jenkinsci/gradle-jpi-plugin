@@ -28,7 +28,8 @@ final class TestHarnessConfigurer {
                     task.getPluginFiles()
                             .from(project.provider(() -> resolveTestPluginArtifacts(testDefaultRuntime).stream()
                                     .map(ResolvedArtifact::getFile)
-                                    .collect(Collectors.toList())));
+                                    .collect(Collectors.toList())))
+                            .builtBy(testDefaultRuntime);
                     task.getFileNameToPluginId()
                             .set(project.provider(() -> resolveTestPluginArtifacts(testDefaultRuntime).stream()
                                     .collect(Collectors.toMap(

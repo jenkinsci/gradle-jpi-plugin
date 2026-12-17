@@ -4,11 +4,15 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.DynamicTest.dynamicTest;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.io.ByteArrayInputStream;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -29,7 +33,7 @@ class TestServerProcessTest {
 
     @TestFactory
     Stream<DynamicTest> terminatesProcessesAfterEveryStartupVerdict() {
-        return Stream.of("success", "crash", "exit")
+        return Stream.of("success", "crash")
                 .map(mode -> dynamicTest(mode, () -> {
                     var pidFile = tempDir.resolve(mode + ".pid");
                     var process = command(mode, pidFile).start();
@@ -42,11 +46,20 @@ class TestServerProcessTest {
                         default -> TestServerTask.Status.EXITED;
                     };
                     assertThat(result.status()).isEqualTo(expected);
-                    if (mode.equals("exit")) {
-                        assertThat(result.exitCode()).isEqualTo(7);
-                    }
                     assertStopped(pidFile);
                 }));
+    }
+
+    @Test
+    void rejectsEarlyExitBecauseDescendantOwnershipIsUnknown() throws Exception {
+        var pidFile = tempDir.resolve("exit.pid");
+        var process = command("exit", pidFile).start();
+
+        assertThatThrownBy(() -> TestServerTask.awaitLaunch(process, 15, ignored -> {}))
+                .isInstanceOf(IOException.class)
+                .hasMessageContaining("exited before its process tree could be captured")
+                .hasMessageContaining("exit code 7");
+        assertStopped(pidFile);
     }
 
     @Test
@@ -90,17 +103,37 @@ class TestServerProcessTest {
     }
 
     @Test
+    void closedOutputWithoutProcessExitStillTimesOut() throws Exception {
+        var pidFile = tempDir.resolve("closed-output.pid");
+        var process = command("closed-output", pidFile).start();
+        await().atMost(Duration.ofSeconds(15)).until(() -> Files.exists(pidFile));
+
+        assertThat(TestServerTask.awaitLaunch(process, 1, ignored -> {}).status())
+                .isEqualTo(TestServerTask.Status.TIMEOUT);
+        assertStopped(pidFile);
+    }
+
+    @Test
     void interruptionDuringCleanupPropagatesInsteadOfReturningSuccess() throws Exception {
         var process = mock(Process.class);
         when(process.getInputStream())
                 .thenReturn(
                         new ByteArrayInputStream("Jenkins is fully up and running\n".getBytes(StandardCharsets.UTF_8)));
         when(process.descendants()).thenReturn(Stream.empty());
-        when(process.waitFor(5, TimeUnit.SECONDS)).thenThrow(new InterruptedException("cleanup cancelled"));
+        var alive = new AtomicBoolean(true);
+        when(process.isAlive()).thenAnswer(ignored -> alive.get());
+        when(process.waitFor(anyLong(), eq(TimeUnit.NANOSECONDS))).thenAnswer(ignored -> {
+            alive.set(false);
+            throw new InterruptedException("cleanup cancelled");
+        });
 
-        assertThatThrownBy(() -> TestServerTask.awaitLaunch(process, 15, ignored -> {}))
-                .isInstanceOf(InterruptedException.class)
-                .hasMessage("cleanup cancelled");
+        try {
+            assertThatThrownBy(() -> TestServerTask.awaitLaunch(process, 15, ignored -> {}))
+                    .isInstanceOf(InterruptedException.class);
+            assertThat(Thread.currentThread().isInterrupted()).isTrue();
+        } finally {
+            Thread.interrupted();
+        }
     }
 
     @Test
@@ -128,6 +161,14 @@ class TestServerProcessTest {
         };
         when(process.getInputStream()).thenReturn(output);
         when(process.descendants()).thenAnswer(ignored -> closed.get() ? Stream.empty() : Stream.of(child));
+        var alive = new AtomicBoolean(true);
+        when(process.isAlive()).thenAnswer(ignored -> alive.get());
+        doAnswer(ignored -> {
+                    alive.set(false);
+                    return null;
+                })
+                .when(process)
+                .destroy();
 
         assertThat(TestServerTask.awaitLaunch(process, 15, ignored -> {}).status())
                 .isEqualTo(TestServerTask.Status.SUCCESS);
@@ -174,7 +215,7 @@ class TestServerProcessTest {
                 return;
             }
             var pidFile = Path.of(args[1]);
-            var child = args[0].equals("exit")
+            var child = List.of("exit", "closed-output").contains(args[0])
                     ? null
                     : command("child", pidFile).inheritIO().start();
             Files.write(
@@ -186,6 +227,10 @@ class TestServerProcessTest {
                 case "success" -> System.out.println("Jenkins is fully up and running");
                 case "crash" -> System.out.println("Failed Loading plugin");
                 case "exit" -> System.exit(7);
+                case "closed-output" -> {
+                    System.out.close();
+                    System.err.close();
+                }
                 default -> {}
             }
             Thread.sleep(60000);
